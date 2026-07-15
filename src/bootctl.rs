@@ -36,3 +36,34 @@ pub fn set_active_slot(slot: usize) -> io::Result<()> {
 pub fn mark_successful() -> io::Result<()> {
     run(&["mark-successful"])
 }
+
+/// `pixel-bootctl current-slot` — the running slot via the boot_control primitive (UFS boot LUN),
+/// used to resolve the current slot when the kernel exposes no `androidboot.slot_suffix` (e.g. a
+/// mainline boot image with no Android bootconfig). Mirrors update_engine asking bootctl for the
+/// current slot instead of parsing the kernel cmdline.
+pub fn current_slot() -> io::Result<usize> {
+    let out = Command::new(BOOTCTL_BIN)
+        .arg("current-slot")
+        .output()
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("failed to run `{BOOTCTL_BIN}` (is it installed/on PATH?): {e}"),
+            )
+        })?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "`{BOOTCTL_BIN} current-slot` exited with {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "a" | "A" => Ok(0),
+        "b" | "B" => Ok(1),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected `{BOOTCTL_BIN} current-slot` output: {other:?}"),
+        )),
+    }
+}
