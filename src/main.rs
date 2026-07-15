@@ -76,15 +76,15 @@ enum Cmd {
 /// Resolve the running slot. Prefer the kernel's `androidboot.slot_suffix` (fast, no dependency,
 /// works on Android/fleet images); when that is absent — a mainline boot image carries no Android
 /// bootconfig, so neither /proc/cmdline nor /proc/bootconfig has it — fall back to the boot_control
-/// primitive (`pixel-bootctl current-slot`, the UFS boot LUN). This is what makes an on-device OTA
-/// possible from a mainline boot without UART.
+/// primitive (`pixel-bootctl current-slot`). This is what makes an on-device OTA possible from a
+/// mainline boot without UART.
 fn resolve_current_slot() -> io::Result<usize> {
     match slot::current() {
         Ok(s) => Ok(s),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let s = bootctl::current_slot()?;
             eprintln!(
-                "note: no androidboot.slot_suffix; current slot {} via pixel-bootctl boot LUN",
+                "note: no androidboot.slot_suffix; current slot {} via `pixel-bootctl current-slot`",
                 slot::letter(s).to_ascii_uppercase()
             );
             Ok(s)

@@ -37,10 +37,10 @@ pub fn mark_successful() -> io::Result<()> {
     run(&["mark-successful"])
 }
 
-/// `pixel-bootctl current-slot` — the running slot via the boot_control primitive (UFS boot LUN),
-/// used to resolve the current slot when the kernel exposes no `androidboot.slot_suffix` (e.g. a
-/// mainline boot image with no Android bootconfig). Mirrors update_engine asking bootctl for the
-/// current slot instead of parsing the kernel cmdline.
+/// `pixel-bootctl current-slot` — the running slot via the boot_control primitive, used to
+/// resolve the current slot when the kernel exposes no `androidboot.slot_suffix` (e.g. a mainline
+/// boot image with no Android bootconfig; pixel-bootctl then reads the devinfo active flag).
+/// Mirrors update_engine asking bootctl for the current slot instead of parsing the kernel cmdline.
 pub fn current_slot() -> io::Result<usize> {
     let out = Command::new(BOOTCTL_BIN)
         .arg("current-slot")
