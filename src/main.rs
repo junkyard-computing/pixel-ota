@@ -46,12 +46,14 @@ enum Cmd {
         #[arg(long)]
         no_switch: bool,
     },
-    /// Reflash the live, single-slot rootfs (`super`) in place via the systemd shutdown
-    /// initramfs. Destructive and rollback-free — see PLAN.md. Run as root.
+    /// Reflash the live rootfs in place. Targets the active slot's half of `super` on a
+    /// rootfs-A/B image (rollback rides the boot slot), or the whole partition on a
+    /// single-rootfs image (destructive, rollback-free). Run as root.
     FlashRootfs {
-        /// rootfs image to write to `super` (raw filesystem image, must fit the partition).
+        /// rootfs image to write (raw filesystem image, must fit the target).
         image: PathBuf,
-        /// Override the rootfs device (default: /dev/disk/by-partlabel/super).
+        /// Override the rootfs device. Default: /dev/mapper/rootfs when the running system
+        /// booted from a mapped A/B slot, else /dev/disk/by-partlabel/super.
         #[arg(long)]
         root_dev: Option<PathBuf>,
         /// Static busybox to stage into the initramfs.
@@ -136,7 +138,7 @@ fn main() -> io::Result<()> {
             dry_run,
             no_reboot,
         } => {
-            let dev = root_dev.unwrap_or_else(|| PathBuf::from(rootfs::ROOT_DEV));
+            let dev = root_dev.unwrap_or_else(rootfs::default_root_dev);
             rootfs::run(
                 &image,
                 &dev,
