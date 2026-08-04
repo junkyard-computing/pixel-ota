@@ -43,17 +43,28 @@ pub const SLOT_DEV: &str = "/dev/mapper/rootfs";
 /// ship together and cannot disagree.
 ///
 /// What this buys us is the fit check and the warning being right for the common
-/// case (updating a device to the same layout it already runs). It errs toward
-/// the SMALLER target: on an A/B device the half is half the size, so sizing
-/// against it rejects an over-large image that sizing against the whole
-/// partition would wave through.
-pub fn default_root_dev() -> PathBuf {
+/// case (updating a device to the same layout it already runs).
+///
+/// ★ The choice is by SIZE, not merely by whether a half is mapped. An earlier
+/// version keyed only on the mapping and "erred toward the smaller target",
+/// which sounded conservative and was wrong: a MIGRATION or RESTRUCTURE stages
+/// the whole-partition `super.img`, which is legitimately twice the size of a
+/// half, so sizing it against the half refused the one image whose job is to
+/// establish the layout. Caught on hardware 2026-08-04 — a fleet deploy failed
+/// on the only already-A/B device with
+///   image (8531214336 bytes) does not fit /dev/mapper/rootfs (4265607168 bytes)
+/// while the two non-A/B devices migrated fine, because with no mapping present
+/// the bug could not trigger. Same rule the dracut hook applies, and the two must
+/// agree or one of them refuses what the other accepts.
+pub fn default_root_dev(image_len: u64) -> PathBuf {
     let slot = PathBuf::from(SLOT_DEV);
-    if slot.exists() {
-        slot
-    } else {
-        PathBuf::from(ROOT_DEV)
+    if slot.exists()
+        && let Ok(half) = flash::device_size(&slot)
+        && image_len <= half
+    {
+        return slot;
     }
+    PathBuf::from(ROOT_DEV)
 }
 
 /// True when `dev` is the mapped A/B slot rather than the whole partition.
@@ -481,11 +492,23 @@ mod tests {
         // Which one depends on whether this machine happens to have a mapped slot,
         // so assert the invariant rather than a value: it must never return some
         // third path, because both the fit check and the warning branch on it.
-        let d = default_root_dev();
-        assert!(
-            d == Path::new(SLOT_DEV) || d == Path::new(ROOT_DEV),
-            "unexpected default root dev: {}",
-            d.display()
-        );
+        for len in [1u64, 4_194_304_000, u64::MAX] {
+            let d = default_root_dev(len);
+            assert!(
+                d == Path::new(SLOT_DEV) || d == Path::new(ROOT_DEV),
+                "unexpected default root dev for len {len}: {}",
+                d.display()
+            );
+        }
+    }
+
+    #[test]
+    fn a_whole_partition_image_never_targets_a_half() {
+        // THE regression test. Keying only on "is a half mapped?" made this return
+        // the half for any image, so a migration staging the whole-partition
+        // super.img was refused with "does not fit /dev/mapper/rootfs" -- the one
+        // image whose job is to establish the layout. An image larger than any
+        // plausible half must resolve to the whole partition, mapping or not.
+        assert_eq!(default_root_dev(u64::MAX), Path::new(ROOT_DEV));
     }
 }

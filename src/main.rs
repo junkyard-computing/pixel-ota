@@ -138,7 +138,17 @@ fn main() -> io::Result<()> {
             dry_run,
             no_reboot,
         } => {
-            let dev = root_dev.unwrap_or_else(rootfs::default_root_dev);
+            // The default target depends on how big the image is: one that fits a
+            // mapped A/B half is an in-layout upgrade, anything larger is a
+            // whole-partition image (migration/restructure). Same rule the dracut
+            // hook uses.
+            let dev = match root_dev {
+                Some(d) => d,
+                None => {
+                    let len = flash::device_size(&image)?;
+                    rootfs::default_root_dev(len)
+                }
+            };
             rootfs::run(
                 &image,
                 &dev,
