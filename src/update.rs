@@ -13,6 +13,11 @@ pub struct Plan {
     pub target: usize,
     /// (image path, partition name, target device path)
     pub items: Vec<(std::path::PathBuf, &'static str, std::path::PathBuf)>,
+    /// Inactive-slot `dtbo` device to **clear (UNMAP)** when the image set carries no `dtbo.img`.
+    /// A mainline image ships no dtbo (its dtb is self-contained), so the target slot must be
+    /// left with no overlay — otherwise a stale/factory dtbo there crashes the bootloader after
+    /// the switch. `None` when a real `dtbo.img` is being flashed instead (e.g. AOSP track).
+    pub clear_dtbo: Option<std::path::PathBuf>,
 }
 
 /// Build the flash plan from an image directory for a given target slot.
@@ -39,10 +44,18 @@ pub fn plan(image_dir: &Path, current: usize, target: usize) -> io::Result<Plan>
         }
     }
     items.sort_by_key(|(_, part, _)| flash::BOOT_CHAIN.iter().position(|p| p == part));
+    // If no dtbo.img is being flashed, the target slot's dtbo must be cleared (UNMAP), not left
+    // as-is: a stale/factory overlay there is what crashes the felix bootloader after a switch.
+    let clear_dtbo = if items.iter().any(|(_, part, _)| *part == "dtbo") {
+        None
+    } else {
+        Some(slot::partition_path("dtbo", target))
+    };
     Ok(Plan {
         current,
         target,
         items,
+        clear_dtbo,
     })
 }
 
@@ -74,6 +87,20 @@ pub fn run(p: &Plan, dry_run: bool, no_switch: bool) -> io::Result<()> {
             if dry_run { "would flash" } else { "flashed" },
             part,
             dev.display()
+        );
+    }
+    if let Some(dtbo_dev) = &p.clear_dtbo {
+        if !dtbo_dev.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("target dtbo device {} not found", dtbo_dev.display()),
+            ));
+        }
+        flash::discard_partition(dtbo_dev, dry_run)?;
+        println!(
+            "  {} dtbo -> {} (UNMAP; no dtbo.img, so the bootloader skips the overlay)",
+            if dry_run { "would clear" } else { "cleared" },
+            dtbo_dev.display()
         );
     }
     if no_switch {
@@ -108,5 +135,35 @@ mod tests {
     fn refuses_active_slot() {
         let err = plan(Path::new("/nonexistent"), 0, 0).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn clears_dtbo_when_image_absent() {
+        let dir = std::env::temp_dir().join("pixel-ota-test-nodtbo");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("boot.img"), b"x").unwrap();
+        let p = plan(&dir, 0, 1).unwrap();
+        assert!(
+            p.clear_dtbo.is_some(),
+            "no dtbo.img -> the inactive dtbo must be cleared"
+        );
+        assert!(p.items.iter().any(|(_, part, _)| *part == "boot"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keeps_dtbo_when_image_present() {
+        let dir = std::env::temp_dir().join("pixel-ota-test-withdtbo");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("boot.img"), b"x").unwrap();
+        fs::write(dir.join("dtbo.img"), b"x").unwrap();
+        let p = plan(&dir, 0, 1).unwrap();
+        assert!(
+            p.clear_dtbo.is_none(),
+            "a real dtbo.img -> flash it, do not clear"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

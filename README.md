@@ -31,6 +31,20 @@ The boot chain it flashes (the slot must be consistent for the bootloader to acc
 `boot, init_boot, vendor_boot, vendor_kernel_boot, dtbo, vbmeta, vbmeta_system, vbmeta_vendor,
 pvmfw`.
 
+**dtbo is special — it is the network-safe equivalent of `fastboot erase dtbo`.** A mainline
+image ships **no `dtbo.img`** (its dtb is self-contained), so when `<dir>` contains no `dtbo.img`
+the updater **clears (UNMAP/discard)** the target slot's `dtbo` instead of leaving it as-is —
+otherwise a stale/factory overlay on that slot crashes the felix bootloader after the switch. When
+a real `dtbo.img` *is* present (e.g. the AOSP track's variant overlays) it is flashed normally.
+
+⚠ Clearing is done with `blkdiscard` (UNMAP), **never by writing zeros**. 16 MiB of `0x00` is not a
+valid `dt_table`: the felix-14.4 bootloader parses it, derives a NULL dtb, and takes a data-abort in
+`miniheap_free`/`boot_from_images` right after `[DTBO] SOC DTB: index:0` — an unbootable slot. Unmap
+≠ zero-fill; only unmap gives the "no overlay" state. This is the same reason `flash.sh` uses
+`fastboot erase dtbo` and not a zeroed image — `blkdiscard` just does it over the network, from the
+running good slot, targeting the inactive one. Both slots must be cleared over the fleet's lifetime;
+the initial factory flash still `fastboot erase`s both, and each OTA clears the inactive one.
+
 ### rootfs: in-place online reflash (no A/B yet)
 
 On these devices `super` (the rootfs) is a **single, non-slotted** partition that is also the

@@ -7,6 +7,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::process::Command;
 
 /// Slotted verified-boot-chain partitions, in flash order. A felix slot switch only boots if the
 /// whole chain on the target slot is consistent (we confirmed dtbo/vbmeta*/pvmfw differ per slot).
@@ -66,6 +67,38 @@ pub fn flash_image(image: &Path, dev: &Path, dry_run: bool) -> io::Result<u64> {
     dst.write_all(&data)?;
     dst.sync_all()?;
     Ok(image_len)
+}
+
+/// Clear a slotted partition by **UNMAP/discard** — the network-capable equivalent of
+/// `fastboot erase`. Used for `dtbo` on a mainline image: the mainline dtb is self-contained,
+/// so the bootloader must find **no** overlay on that slot. `fastboot erase` unmaps the
+/// partition (the bootloader then skips the overlay); this issues the same UFS UNMAP from the
+/// running OS via `blkdiscard`, so the fleet can do it over the network with no fastboot.
+///
+/// ⚠ NEVER write zeros here, and never pass `blkdiscard -z`/`--zeroout`. 16 MiB of `0x00` is
+/// NOT a valid `dt_table`: the felix-14.4 bootloader parses it, derives a NULL dtb, and takes a
+/// data-abort in `miniheap_free` (`boot_from_images`) right after `[DTBO] SOC DTB: index:0` —
+/// an unbootable slot. Unmap ≠ zero-fill; only unmap yields the "skip" state. If discard fails
+/// we return an error and refuse to proceed: writing zeros as a "fallback" would brick the slot.
+pub fn discard_partition(dev: &Path, dry_run: bool) -> io::Result<()> {
+    if dry_run {
+        return Ok(());
+    }
+    // Plain discard (UNMAP) of the whole partition. No `-z`: see the ⚠ above.
+    let status = Command::new("blkdiscard").arg(dev).status().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("failed to run blkdiscard on {}: {e}", dev.display()),
+        )
+    })?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "blkdiscard {} failed ({status}); refusing to continue \
+             (NOT falling back to zero-fill — that crashes the bootloader)",
+            dev.display()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
