@@ -26,8 +26,51 @@ use std::process::Command;
 
 use crate::flash;
 
-/// Default device for the live rootfs partition.
+/// Default device for the live rootfs partition (whole-partition layout).
 pub const ROOT_DEV: &str = "/dev/disk/by-partlabel/super";
+/// Active rootfs slot when the image uses rootfs A/B: the initramfs `rootfs-slot`
+/// module maps one half of `super` here with dm-linear.
+pub const SLOT_DEV: &str = "/dev/mapper/rootfs";
+
+/// Pick the rootfs device to size against: the mapped slot half when the running
+/// system booted from one, otherwise the whole partition.
+///
+/// ★ This is an OBSERVATION OF THE RUNNING IMAGE, not a decision about the next
+/// boot. Whether the next boot maps halves is determined by the initramfs inside
+/// the `vendor_boot` being flashed, which userspace here cannot inspect. The
+/// authoritative choice therefore lives in the dracut pre-mount hook, which runs
+/// after `rootfs-slot` and simply looks for the device node — the two modules
+/// ship together and cannot disagree.
+///
+/// What this buys us is the fit check and the warning being right for the common
+/// case (updating a device to the same layout it already runs).
+///
+/// ★ The choice is by SIZE, not merely by whether a half is mapped. An earlier
+/// version keyed only on the mapping and "erred toward the smaller target",
+/// which sounded conservative and was wrong: a MIGRATION or RESTRUCTURE stages
+/// the whole-partition `super.img`, which is legitimately twice the size of a
+/// half, so sizing it against the half refused the one image whose job is to
+/// establish the layout. Caught on hardware 2026-08-04 — a fleet deploy failed
+/// on the only already-A/B device with
+///   image (8531214336 bytes) does not fit /dev/mapper/rootfs (4265607168 bytes)
+/// while the two non-A/B devices migrated fine, because with no mapping present
+/// the bug could not trigger. Same rule the dracut hook applies, and the two must
+/// agree or one of them refuses what the other accepts.
+pub fn default_root_dev(image_len: u64) -> PathBuf {
+    let slot = PathBuf::from(SLOT_DEV);
+    if slot.exists()
+        && let Ok(half) = flash::device_size(&slot)
+        && image_len <= half
+    {
+        return slot;
+    }
+    PathBuf::from(ROOT_DEV)
+}
+
+/// True when `dev` is the mapped A/B slot rather than the whole partition.
+pub fn is_slot_dev(dev: &Path) -> bool {
+    dev == Path::new(SLOT_DEV)
+}
 /// systemd looks here for a `shutdown` binary to pivot into at the end of shutdown/reboot.
 const INITRAMFS_DIR: &str = "/run/initramfs";
 /// Static busybox to stage into the initramfs (provides sh/dd/mount/sync/reboot as applets).
@@ -336,11 +379,25 @@ pub fn run(
 
     arm(&p)?;
     println!("armed {INITRAMFS_DIR} (busybox + shutdown script).");
-    println!(
-        "WARNING: the next reboot will overwrite {} in place. No rollback — a bad image needs \
-         fastboot/recovery to recover.",
-        p.real_node.display()
-    );
+    if is_slot_dev(&p.real_node) {
+        // Rootfs A/B: only THIS slot's half is overwritten, the other half still
+        // holds the previous rootfs and the bootloader's existing retry/rollback
+        // lands on it. Say so accurately rather than repeating the whole-partition
+        // warning: an operator told "no rollback" when there is one will take
+        // precautions they do not need, and will trust the warning less next time
+        // it matters.
+        println!(
+            "the next reboot will overwrite {} — this slot's half of `super`. The other \
+             half keeps the previous rootfs, so a bad image rolls back with the boot slot.",
+            p.real_node.display()
+        );
+    } else {
+        println!(
+            "WARNING: the next reboot will overwrite {} in place. No rollback — a bad image needs \
+             fastboot/recovery to recover.",
+            p.real_node.display()
+        );
+    }
     if no_reboot {
         println!("--no-reboot: the flash runs on your next `reboot`.");
         return Ok(());
@@ -413,5 +470,45 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn slot_dev_is_recognised() {
+        assert!(is_slot_dev(Path::new(SLOT_DEV)));
+    }
+
+    #[test]
+    fn whole_partition_is_not_a_slot() {
+        // The distinction drives the warning text: claiming rollback-safety for a
+        // whole-partition write would be actively misleading, so anything that is
+        // not the mapped half must fall through to the destructive-warning branch.
+        assert!(!is_slot_dev(Path::new(ROOT_DEV)));
+        assert!(!is_slot_dev(Path::new("/dev/sda30")));
+        assert!(!is_slot_dev(Path::new("/dev/mapper/rootfs-something-else")));
+    }
+
+    #[test]
+    fn default_root_dev_is_one_of_the_two_known_targets() {
+        // Which one depends on whether this machine happens to have a mapped slot,
+        // so assert the invariant rather than a value: it must never return some
+        // third path, because both the fit check and the warning branch on it.
+        for len in [1u64, 4_194_304_000, u64::MAX] {
+            let d = default_root_dev(len);
+            assert!(
+                d == Path::new(SLOT_DEV) || d == Path::new(ROOT_DEV),
+                "unexpected default root dev for len {len}: {}",
+                d.display()
+            );
+        }
+    }
+
+    #[test]
+    fn a_whole_partition_image_never_targets_a_half() {
+        // THE regression test. Keying only on "is a half mapped?" made this return
+        // the half for any image, so a migration staging the whole-partition
+        // super.img was refused with "does not fit /dev/mapper/rootfs" -- the one
+        // image whose job is to establish the layout. An image larger than any
+        // plausible half must resolve to the whole partition, mapping or not.
+        assert_eq!(default_root_dev(u64::MAX), Path::new(ROOT_DEV));
     }
 }
